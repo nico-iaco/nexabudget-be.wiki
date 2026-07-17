@@ -7,9 +7,15 @@ NexaBudget offers a robust set of features to manage personal finances, integrat
 ### 1. Account and Transaction Management
 
 * **Manual Accounts:** Users can create manual accounts and track transactions (Income, Expense, Transfer).
-* **Open Banking (GoCardless):** Users can link real bank accounts via GoCardless.
-  * Background syncing keeps transactions up-to-date.
-  * Sync uses distributed locks to prevent race conditions.
+* **Open Banking — multi-provider (GoCardless + Enable Banking):** Users can link real bank accounts
+  via either **GoCardless** (fronted by an external `gocardless-integrator` microservice) or
+  **Enable Banking** (Cloud API called directly, JWT RS256 auth — see [ENABLE_BANKING_SETUP.md](ENABLE_BANKING_SETUP)).
+  A provider-agnostic `BankAggregationProvider` strategy (see [ARCHITECTURE.md](ARCHITECTURE))
+  lets `AccountService` dispatch to whichever provider an `Account` is linked to (`Account.provider`).
+  * Background syncing keeps transactions up-to-date for both providers.
+  * Sync uses a database-level atomic lock to prevent race conditions.
+  * `requiresReauth` on `AccountResponse` signals an expired consent/session for either provider —
+    the frontend re-runs the link flow to clear it.
 * **Multi-Currency:** Automatic exchange rate retrieval for transactions moving between accounts of different currencies.
 * **Soft Deletes & Trash:** Deleting an account or transaction moves it to the Trash (soft delete). A scheduled task purges items older than 30 days.
 
@@ -51,22 +57,44 @@ Two-step flow under `POST /api/accounts/{id}/import/…`:
 
 Deduplication uses SHA-256 of `(accountId|date|amount|description)` stored in `transactions.import_hash`, plus the external `FITID` (`external_id`). Parsers: Apache Commons CSV (configurable `CsvColumnMapping`); OFX 1.x SGML / 2.x XML via regex.
 
+## Bank Aggregation (GoCardless + Enable Banking)
+
+`BankingController` (`/api/banking/{provider}/...`) is the unified entrypoint for both providers,
+where `{provider}` is `gocardless` or `enable-banking`. The legacy `GocardlessController`
+(`/api/gocardless/...`) still works unchanged and is **deprecated** — new integrations should target
+`/api/banking/gocardless/...` instead.
+
+| Endpoint | Method | Purpose |
+| :--- | :--- | :--- |
+| `/{provider}/banks?countryCode=` | GET | List supported banks/ASPSPs. For Enable Banking, each `id` encodes `"<name>|<country>"` — pass it back verbatim, don't reconstruct it. |
+| `/{provider}/link` | POST | `{ institutionId, localAccountId }` → `{ redirectUrl, providerReference }`. Opens the bank consent redirect. |
+| `/{provider}/{localAccountId}/session` | POST | `{ code }` → `{ providerReference, accounts }`. **Enable Banking only** — exchanges the callback `code` for a session. No-op for GoCardless. |
+| `/{provider}/{localAccountId}/accounts` | GET | `{ providerReference, accounts }`. For GoCardless: poll here until `accounts` is populated. For Enable Banking: always empty — accounts are already returned by `/session`. |
+| `/{provider}/{localAccountId}/link` | POST | `{ accountId }` → 200. Links the chosen provider account to the local `Account`. |
+| `/{provider}/{localAccountId}/sync` | POST | `{ actualBalance }` → 202 Accepted. Async transaction sync, identical behavior for both providers. |
+
+**Flow difference:** GoCardless is a single-step redirect + poll; Enable Banking is two-step
+(redirect → callback `code` → `POST /session`). See [ENABLE_BANKING_SETUP.md](ENABLE_BANKING_SETUP#4-the-callback-route-is-a-single-static-frontend-owned-page)
+for how the frontend callback page must be implemented (one static route, `state` carries the
+`localAccountId`).
+
 ## API Structure
 
-The API is exposed via 16 REST controllers, secured by JWT or `X-Api-Key` (see [SECURITY.md](SECURITY)).
+The API is exposed via 18 REST controllers, secured by JWT or `X-Api-Key` (see [SECURITY.md](SECURITY)).
 
 | Controller | Base Path | Responsibility |
 | :--- | :--- | :--- |
 | `AuthController` | `/api/auth` | Login, registration, JWT issuance. Rate-limited. |
 | `UserController` | `/api/users` | User profile, `defaultCurrency`, password change. |
 | `ApiKeyController` | `/api/api-keys` | M2M API keys (plaintext returned only on creation). |
-| `AccountController` | `/api/accounts` | CRUD on accounts (manual & GoCardless-linked). |
+| `AccountController` | `/api/accounts` | CRUD on accounts (manual, GoCardless-linked, or Enable Banking-linked). |
 | `TransactionController` | `/api/transactions` | CRUD on transactions. Paged: `GET /paged?page=&size=`. |
 | `CategoryController` | `/api/categories` | User categories; uniqueness on `(user, name)`. |
 | `BudgetController` | `/api/budgets` | Budgets per category; `monthly-summary?date=` for dashboard. |
 | `BudgetAlertController` | `/api/budget-alerts` | Per-budget threshold (1–100%); one email per period. |
 | `BudgetTemplateController` | `/api/budget-templates` | Recurring budgets (MONTHLY/QUARTERLY/YEARLY). |
-| `GocardlessController` | `/api/gocardless` | Bank link flow & sync trigger. |
+| `BankingController` | `/api/banking/{provider}` | Unified bank link flow & sync trigger — GoCardless + Enable Banking. |
+| `GocardlessController` | `/api/gocardless` | **Deprecated** shim, GoCardless-only, kept for frontend compat — see `BankingController` above. |
 | `CryptoPortfolioController` | `/api/crypto` | Binance + Coinbase holdings & portfolio value. |
 | `ChatController` | `/api/chat` | NexaBot — Gemini chat with tool-calling, persistent sessions. |
 | `ReportController` | `/api/reports` | Reports + async AI analysis (`/ai-analysis`, `/ai-analysis/{jobId}`). |
